@@ -1,7 +1,21 @@
 "use client";
 
-import { type FormEvent, useEffect, useRef, useState } from "react";
-import { request } from "@/lib/api";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { type Command, request } from "@/lib/api";
+import {
+  type ActionState,
+  type Proposal,
+  CANCEL_WORDS,
+  CONFIRM_WORDS,
+  describeCommand,
+  executeProposal,
+  expired,
+} from "../assistant/actions";
+import {
+  speechSupportNote,
+  useSpeaker,
+  useVoiceInput,
+} from "../assistant/speech";
 import { usePlantcare } from "../plantcare-context";
 import styles from "./chat.module.css";
 
@@ -36,6 +50,7 @@ type Message = {
       model: string;
       fallback_used: boolean;
     };
+    proposed_action?: Proposal | null;
   };
 };
 type MessagePage = {
@@ -52,6 +67,7 @@ type ProviderInfo = {
   default_mode: Mode;
   auto_preference: "cloud" | "local";
   providers: { name: "cloud" | "local"; model: string; configured: boolean }[];
+  actions_enabled?: boolean;
 };
 
 const labels: Record<string, string> = {
@@ -80,6 +96,12 @@ const questions = [
   "Ảnh gần nhất có bao nhiêu quả chín?",
   "Ảnh lá mới nhất gợi ý gì và nên kiểm tra dấu hiệu nào?",
 ];
+const actionQuestions = [
+  "Tưới thử 3 giây",
+  "Bật tưới tự động mỗi 1 phút, ngưỡng 30%, tưới 4 giây, nghỉ 30 giây",
+  "Giả lập trời sắp mưa",
+  "Chụp ảnh cây và phân tích",
+];
 const dateTime = new Intl.DateTimeFormat("vi-VN", {
   timeZone: "Asia/Ho_Chi_Minh",
   dateStyle: "short",
@@ -97,7 +119,9 @@ function errorText(error: unknown) {
 
 function AnswerDetails({ details }: { details: Message["details"] }) {
   const { llm, sources, agents_used: agents } = details;
-  const citedSources = sources?.filter((source) => source.kind === "knowledge" && source.citation);
+  const citedSources = sources?.filter(
+    (source) => source.kind === "knowledge" && source.citation,
+  );
   return (
     <>
       {llm && (
@@ -149,8 +173,66 @@ function AnswerDetails({ details }: { details: Message["details"] }) {
   );
 }
 
-export function ChatView() {
-  const { token } = usePlantcare();
+function ActionCard({
+  proposal,
+  state,
+  command,
+  busy,
+  run,
+  cancel,
+}: {
+  proposal: Proposal;
+  state: ActionState | undefined;
+  command: Command | undefined;
+  busy: boolean;
+  run: () => void;
+  cancel: () => void;
+}) {
+  const waiting = !state || state.status === "pending";
+  const stale = waiting && expired(proposal);
+  return (
+    <div className={styles.action} role="group" aria-label="Thao tác đề xuất">
+      <strong>{proposal.summary}</strong>
+      {waiting && !stale && (
+        <div className={styles.actionButtons}>
+          <button
+            type="button"
+            className="button"
+            disabled={busy}
+            onClick={run}
+          >
+            {proposal.confirm ? "Xác nhận" : "Thực hiện"}
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={busy}
+            onClick={cancel}
+          >
+            Hủy
+          </button>
+        </div>
+      )}
+      {stale && <p>Đề xuất đã hết hạn. Hãy nói lại yêu cầu nếu vẫn cần.</p>}
+      {state?.status === "running" && <p role="status">Đang thực hiện…</p>}
+      {state?.status === "cancelled" && <p>Đã hủy, không gửi lệnh.</p>}
+      {state?.status === "failed" && (
+        <p className={styles.actionFailed}>
+          Không thực hiện được: {state.text}
+        </p>
+      )}
+      {state?.status === "done" && (
+        <p className={styles.actionDone}>
+          ✓ {state.text}
+          {command && ` Thiết bị: ${describeCommand(command)}.`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function ChatView({ compact = false }: { compact?: boolean }) {
+  const { token, data } = usePlantcare();
   const [providerInfo, setProviderInfo] = useState<ProviderInfo | null>(null);
   const [providerHealth, setProviderHealth] = useState<
     Partial<Record<"cloud" | "local", boolean>>
@@ -166,7 +248,16 @@ export function ChatView() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
+  const [actions, setActions] = useState<Record<string, ActionState>>({});
   const attempt = useRef<{ key: string; id: string } | null>(null);
+  const started = useRef(new Set<string>());
+  const policy = useRef(data.policy);
+  const inputId = useId();
+  const speaker = useSpeaker();
+  const [voiceNote] = useState(speechSupportNote);
+  useEffect(() => {
+    policy.current = data.policy;
+  }, [data.policy]);
   const input = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLOListElement>(null);
 
@@ -273,10 +364,69 @@ export function ChatView() {
     }
   }
 
-  async function send(event: FormEvent<HTMLFormElement>) {
+  // Chỉ câu trả lời cuối cùng mới nhận "xác nhận" bằng lời; đã hỏi sang chuyện khác thì
+  // phải bấm nút trên thẻ, tránh nghe nhầm làm chạy một lệnh bơm cũ.
+  function pendingConfirmation() {
+    const message = messages.at(-1);
+    const proposal = message?.details.proposed_action;
+    if (message?.role !== "assistant" || !proposal?.confirm) return null;
+    if (
+      expired(proposal) ||
+      actions[message.id] ||
+      started.current.has(message.id)
+    )
+      return null;
+    return { id: message.id, proposal };
+  }
+
+  async function runAction(id: string, proposal: Proposal) {
+    // Ref chặn bấm đúp trước khi state kịp cập nhật.
+    if (started.current.has(id)) return;
+    started.current.add(id);
+    setActions((current) => ({ ...current, [id]: { status: "running" } }));
+    try {
+      const result = await executeProposal(proposal, token, policy.current);
+      setActions((current) => ({
+        ...current,
+        [id]: { status: "done", ...result },
+      }));
+      speaker.speak(result.text);
+    } catch (failure) {
+      const text = errorText(failure);
+      setActions((current) => ({
+        ...current,
+        [id]: { status: "failed", text },
+      }));
+      speaker.speak(`Không thực hiện được. ${text}`);
+    }
+  }
+
+  function cancelAction(id: string) {
+    if (started.current.has(id)) return;
+    started.current.add(id);
+    setActions((current) => ({ ...current, [id]: { status: "cancelled" } }));
+    speaker.speak("Đã hủy.");
+  }
+
+  function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const message = draft.trim();
+    void submit(draft);
+  }
+
+  async function submit(text: string) {
+    const message = text.trim();
     if (!message || busy) return;
+    const pending = pendingConfirmation();
+    if (pending && CONFIRM_WORDS.test(message)) {
+      setDraft("");
+      await runAction(pending.id, pending.proposal);
+      return;
+    }
+    if (pending && CANCEL_WORDS.test(message)) {
+      setDraft("");
+      cancelAction(pending.id);
+      return;
+    }
     setBusy(true);
     setSending(true);
     setError("");
@@ -323,6 +473,12 @@ export function ChatView() {
       requestAnimationFrame(() =>
         log.current?.scrollTo({ top: log.current.scrollHeight }),
       );
+      const proposal = turn.assistant_message.details.proposed_action;
+      if (proposal && !proposal.confirm) {
+        void runAction(turn.assistant_message.id, proposal);
+      } else {
+        speaker.speak(turn.assistant_message.content);
+      }
     } catch (failure) {
       setError(errorText(failure));
     } finally {
@@ -331,52 +487,67 @@ export function ChatView() {
     }
   }
 
+  const voice = useVoiceInput((text) => void submit(text));
   const unavailable = mode !== "auto" && providerHealth[mode] === false;
   return (
-    <div className={styles.layout}>
-      <aside className={`card ${styles.history}`} aria-label="Hội thoại">
-        <div className={styles.historyHeading}>
-          <h2>Hội thoại</h2>
-          <button
-            type="button"
-            className="button secondary"
-            onClick={newConversation}
-            disabled={busy || !ready}
-          >
-            Hội thoại mới
-          </button>
-        </div>
-        <ul>
-          {conversations.map((item) => (
-            <li key={item.id}>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => selectConversation(item)}
-                aria-current={item.id === conversation?.id ? "true" : undefined}
-              >
-                {item.title}
-              </button>
-            </li>
-          ))}
-        </ul>
-        {nextOffset !== null && (
-          <button
-            className="text-button"
-            type="button"
-            disabled={busy}
-            onClick={loadMore}
-          >
-            Xem thêm hội thoại
-          </button>
-        )}
-      </aside>
+    <div className={compact ? styles.compact : styles.layout}>
+      {!compact && (
+        <aside className={`card ${styles.history}`} aria-label="Hội thoại">
+          <div className={styles.historyHeading}>
+            <h2>Hội thoại</h2>
+            <button
+              type="button"
+              className="button secondary"
+              onClick={newConversation}
+              disabled={busy || !ready}
+            >
+              Hội thoại mới
+            </button>
+          </div>
+          <ul>
+            {conversations.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => selectConversation(item)}
+                  aria-current={
+                    item.id === conversation?.id ? "true" : undefined
+                  }
+                >
+                  {item.title}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {nextOffset !== null && (
+            <button
+              className="text-button"
+              type="button"
+              disabled={busy}
+              onClick={loadMore}
+            >
+              Xem thêm hội thoại
+            </button>
+          )}
+        </aside>
+      )}
       <section
-        className={`card ${styles.panel}`}
+        className={`${compact ? "" : "card"} ${styles.panel}`}
         aria-label="Trò chuyện với trợ lý"
       >
         <div className={styles.toolbar}>
           <h2>{conversation?.title ?? "Hỏi về vườn cà chua"}</h2>
+          {compact && (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={newConversation}
+              disabled={busy || !ready || !conversation}
+            >
+              Hội thoại mới
+            </button>
+          )}
           <label>
             Mô hình
             <select
@@ -406,7 +577,10 @@ export function ChatView() {
         {!ready && !error && <p role="status">Đang mở trợ lý…</p>}
         {ready && !messages.length && (
           <div className={styles.suggestions} aria-label="Câu hỏi gợi ý">
-            {questions.map((question) => (
+            {[
+              ...(providerInfo?.actions_enabled ? actionQuestions : []),
+              ...(compact ? questions.slice(0, 2) : questions),
+            ].map((question) => (
               <button
                 key={question}
                 type="button"
@@ -443,6 +617,28 @@ export function ChatView() {
               >
                 <strong>{message.role === "user" ? "Bạn" : "Trợ lý"}</strong>
                 <p>{message.content}</p>
+                {message.role === "assistant" &&
+                  message.details.proposed_action && (
+                    <ActionCard
+                      proposal={message.details.proposed_action}
+                      state={actions[message.id]}
+                      command={data.commands?.find((command) => {
+                        const state = actions[message.id];
+                        return (
+                          state?.status === "done" &&
+                          command.id === state.commandId
+                        );
+                      })}
+                      busy={busy}
+                      run={() =>
+                        void runAction(
+                          message.id,
+                          message.details.proposed_action!,
+                        )
+                      }
+                      cancel={() => cancelAction(message.id)}
+                    />
+                  )}
                 {message.role === "assistant" && (
                   <AnswerDetails details={message.details} />
                 )}
@@ -460,27 +656,75 @@ export function ChatView() {
             {error}
           </p>
         )}
+        {voice.listening && (
+          <p role="status" className={styles.listening}>
+            Đang nghe… {voice.interim}
+          </p>
+        )}
+        {voice.error && !voice.listening && (
+          <p role="alert" className={styles.notice}>
+            {voice.error}
+          </p>
+        )}
         <form className={styles.compose} onSubmit={send}>
-          <label htmlFor="chat-message">Câu hỏi của bạn</label>
+          <label htmlFor={inputId}>Câu hỏi của bạn</label>
           <textarea
             ref={input}
-            id="chat-message"
+            id={inputId}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
-            rows={3}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void submit(draft);
+              }
+            }}
+            rows={compact ? 2 : 3}
             maxLength={1200}
             disabled={busy || !ready}
           />
           <div className={styles.composeActions}>
-            <span>Trợ lý có thể tư vấn từ dữ liệu hiện có.</span>
-            <button
-              className="button"
-              disabled={!ready || busy || !draft.trim()}
-              type="submit"
-            >
-              {sending ? "Đang gửi…" : "Gửi câu hỏi"}
-            </button>
+            <span>
+              {providerInfo?.actions_enabled
+                ? "Trợ lý đọc dữ liệu và thực hiện thao tác sau khi bạn xác nhận."
+                : "Trợ lý có thể tư vấn từ dữ liệu hiện có."}
+            </span>
+            <div className={styles.composeButtons}>
+              <button
+                type="button"
+                className={`button secondary ${speaker.enabled ? styles.toggled : ""}`}
+                aria-pressed={speaker.enabled}
+                onClick={speaker.toggle}
+                disabled={!speaker.hasVoice}
+                title={
+                  speaker.hasVoice
+                    ? "Đọc câu trả lời bằng giọng nói"
+                    : "Máy chưa có giọng đọc tiếng Việt"
+                }
+              >
+                {speaker.enabled ? "🔊 Đang đọc" : "🔈 Đọc trả lời"}
+              </button>
+              <button
+                type="button"
+                className={`button secondary ${voice.listening ? styles.toggled : ""}`}
+                aria-label={voice.listening ? "Dừng nghe" : "Nói với trợ lý"}
+                aria-pressed={voice.listening}
+                onClick={voice.listening ? voice.stop : voice.start}
+                disabled={!voice.supported || !ready || busy}
+                title={voiceNote || "Bấm rồi nói bằng tiếng Việt"}
+              >
+                {voice.listening ? "⏹ Dừng" : "🎤 Nói"}
+              </button>
+              <button
+                className="button"
+                disabled={!ready || busy || !draft.trim()}
+                type="submit"
+              >
+                {sending ? "Đang gửi…" : "Gửi câu hỏi"}
+              </button>
+            </div>
           </div>
+          {voiceNote && <p className={styles.metadata}>{voiceNote}</p>}
         </form>
       </section>
     </div>

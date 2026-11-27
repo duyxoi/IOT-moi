@@ -148,3 +148,63 @@
     overflow-y: auto;
   }
 }
+
+.compact {
+  display: grid;
+  min-width: 0;
+}
+
+.compact .panel {
+  padding: 0;
+}
+
+.compact .messages {
+  max-height: min(46vh, 420px);
+}
+
+.compact .suggestions {
+  grid-template-columns: minmax(0, 1fr);
+  margin: 12px 0;
+}
+
+.action {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--green);
+  background: var(--surface-soft);
+}
+
+.action p {
+  margin: 0;
+}
+
+.actionButtons,
+.composeButtons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.actionDone {
+  color: var(--green);
+}
+
+.actionFailed {
+  color: var(--danger);
+}
+
+.listening {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  color: var(--green);
+}
+
+.toggled {
+  border-color: var(--green);
+  color: var(--green);
+  font-weight: 600;
+}

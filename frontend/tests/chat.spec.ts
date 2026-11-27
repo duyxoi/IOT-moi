@@ -74,6 +74,15 @@ test("chat persists a conversation and shows provider, evidence, and mobile layo
         features: { chat: true, monitoring: false },
         latest: null,
         jobs: [],
+        commands: [],
+        history: [],
+        policy: {
+          enabled: false,
+          daily_times: [],
+          last_schedule_at: null,
+          last_schedule_status: "",
+          last_schedule_reason: "",
+        },
         device: { pump: "off" },
         stale: true,
       };

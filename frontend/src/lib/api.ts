@@ -42,6 +42,7 @@ export type Command = {
   reason: string;
   origin: string;
   issued_at: string;
+  updated_at: string;
   events: { status: string; reason: string; at: string }[];
 };
 export type Policy = {

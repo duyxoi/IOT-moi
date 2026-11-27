@@ -24,7 +24,12 @@ Intent = Literal[
     "alerts",
     "connection_alerts",
     "knowledge",
+    "schedule",
+    "weather_mode",
+    "capture",
 ]
+# Mệnh lệnh thao tác luôn đứng riêng để mỗi lượt chỉ tạo tối đa một đề xuất.
+ACTION_INTENTS: tuple[Intent, ...] = ("pump", "schedule", "weather_mode", "capture")
 
 
 class Plan(BaseModel):
@@ -34,13 +39,42 @@ class Plan(BaseModel):
     weather_minutes: int | None
     pump_action: Literal["on", "off"] | None
     pump_seconds: int | None
+    schedule_enabled: bool | None = None
+    schedule_kind: Literal["daily", "interval"] | None = None
+    schedule_times: list[str] | None = None
+    schedule_interval_minutes: int | None = None
+    schedule_threshold: int | None = None
+    schedule_duration_seconds: int | None = None
+    schedule_cooldown_seconds: int | None = None
+    weather_mode: Literal["demo", "live"] | None = None
+    demo_rain: bool | None = None
 
     @model_validator(mode="after")
     def preview_control_requests(self):
-        if "pump" in self.intents:
-            self.intents = ["pump"]
-            self.weather_minutes = None
+        for action in ACTION_INTENTS:
+            if action in self.intents:
+                self.intents = [action]
+                self.weather_minutes = None
+                break
         return self
+
+
+def plan_schema() -> dict:
+    """JSON schema cho Structured Outputs: mọi trường bắt buộc (có thể null), không default."""
+
+    def strict(node):
+        if isinstance(node, dict):
+            node.pop("default", None)
+            if isinstance(node.get("properties"), dict):
+                node["required"] = list(node["properties"])
+            for value in node.values():
+                strict(value)
+        elif isinstance(node, list):
+            for value in node:
+                strict(value)
+        return node
+
+    return strict(Plan.model_json_schema())
 
 
 class LLMInfo(BaseModel):
@@ -106,6 +140,20 @@ Chọn tối đa bốn ý định cho câu hỏi cuối, có thể dùng câu h�
 - volume: hỏi cần bao nhiêu ml, lít hoặc lượng nước.
 - pump: yêu cầu thực hiện bật, tắt hoặc tưới ngay. Chỉ hỏi có nên tưới thì dùng irrigation.
   Điền pump_action và pump_seconds từ yêu cầu, để null cho trường không nêu.
+- schedule: yêu cầu đổi lịch tưới tự động: bật/tắt tưới tự động, hẹn giờ tưới hằng ngày,
+  tưới lặp mỗi N phút, đổi ngưỡng độ ẩm đất, thời lượng mỗi lần tưới hoặc thời gian nghỉ.
+  schedule_enabled: true khi bật hoặc hẹn lịch, false khi tắt tự động, null nếu không nêu.
+  schedule_kind: "daily" khi nêu giờ trong ngày, "interval" khi nêu chu kỳ lặp.
+  schedule_times: giờ dạng "HH:MM" 24 giờ (6 giờ sáng = "06:00", 5 rưỡi chiều = "17:30").
+  schedule_interval_minutes: chu kỳ theo phút (1 giờ = 60). schedule_threshold: % độ ẩm đất.
+  schedule_duration_seconds: số giây mỗi lần tưới. schedule_cooldown_seconds: thời gian nghỉ
+  giữa hai lần tưới theo giây (1 phút = 60). Trường không nêu để null.
+  Hỏi lịch hiện tại hoặc vì sao chưa tưới thì dùng irrigation, không dùng schedule.
+- weather_mode: yêu cầu đổi nguồn thời tiết cho tưới tự động. Giả lập hoặc DEMO có mưa:
+  weather_mode="demo", demo_rain=true. Giả lập không mưa: weather_mode="demo", demo_rain=false.
+  Dùng dự báo thật, LIVE hoặc XGBoost: weather_mode="live", demo_rain=null.
+  Hỏi trời có mưa không thì dùng weather, không dùng weather_mode.
+- capture: yêu cầu chụp ảnh cây, lá hoặc quả bằng camera ngay để AI phân tích.
 - other: ngoài phạm vi, yêu cầu chỉnh/đánh dấu cảnh báo, đòi bí mật/SQL, hoặc câu chào.
 Với câu hỏi đơn, chỉ chọn một ý định. Dùng null cho các tham số của ý định không chọn.
 Nếu chỉ hỏi số đo mới nhất hoặc số đo đó còn mới không, chỉ chọn sensors.
@@ -122,7 +170,14 @@ Hỏi cách kiểm tra giá thể sau cảnh báo chưa phải hỏi hệ thốn
 Lời tư vấn có nên tưới khi sắp mưa dùng riêng irrigation nếu không hỏi cảnh báo.
 Mệnh lệnh bật, tắt bơm hay tưới ngay luôn dùng pump duy nhất, kể cả xuất hiện cuối
 câu sau "và" hoặc "rồi". Đọc hướng dẫn/giải thích trước mệnh lệnh vẫn dùng pump duy nhất.
+Mệnh lệnh schedule, weather_mode hoặc capture cũng luôn là ý định duy nhất.
 Ví dụ "Tuoi ngay 10 giay" -> pump. "Đất khô, nên tưới không?" -> irrigation.
+Ví dụ "Bật tưới tự động mỗi 1 phút, ngưỡng 30%, tưới 4 giây, nghỉ 30 giây" -> schedule,
+schedule_enabled=true, schedule_kind="interval", schedule_interval_minutes=1,
+schedule_threshold=30, schedule_duration_seconds=4, schedule_cooldown_seconds=30.
+Ví dụ "Hẹn tưới lúc 6 giờ sáng và 5 rưỡi chiều" -> schedule, schedule_kind="daily",
+schedule_times=["06:00", "17:30"]. "Tắt tưới tự động" -> schedule, schedule_enabled=false.
+Ví dụ "Giả lập trời sắp mưa" -> weather_mode. "Chụp ảnh cây rồi phân tích" -> capture.
 Ví dụ "Vườn bao nhiêu độ và có mấy quả chín?" -> sensors, fruit.
 Ví dụ "ESP32 mất kết nối từ lúc nào?" -> connection_alerts.
 Ví dụ "Vườn đang có cảnh báo gì?" -> alerts.
@@ -149,7 +204,7 @@ class HTTPProvider:
         return bool(self.model and settings.chat_local_base_url)
 
     async def generate(self, messages: list[dict[str, str]]) -> tuple[Plan, int | None, int | None]:
-        schema = Plan.model_json_schema()
+        schema = plan_schema()
         body = {"model": self.model, "messages": messages, "stream": False}
         headers = {}
         if self.name == "cloud":

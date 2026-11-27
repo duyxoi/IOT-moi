@@ -5,3 +5,4 @@
 *.toml text eol=lf
 Dockerfile text eol=lf
 .env.example text eol=lf
+model-artifacts/** -text

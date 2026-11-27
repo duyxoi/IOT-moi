@@ -234,7 +234,7 @@ def _save_turn(
         statuses = {result.status for result in results}
         status = next(
             value
-            for value in ("read_only", "insufficient_data", "ok", "unsupported")
+            for value in ("action", "read_only", "insufficient_data", "ok", "unsupported")
             if value in statuses
         )
         agents = list(dict.fromkeys(result.agent for result in results))
@@ -266,6 +266,7 @@ def _save_turn(
                 "irrigation_decision": next(
                     (item.decision for item in results if item.decision), None
                 ),
+                "proposed_action": next((item.action for item in results if item.action), None),
             },
         )
         db.add_all([user, assistant])
@@ -276,6 +277,11 @@ def _save_turn(
                 args["weather_minutes"] = plan.weather_minutes
             if result.intent == "pump":
                 args.update(action=plan.pump_action, seconds=plan.pump_seconds)
+            if result.action:
+                args["proposal"] = {
+                    "kind": result.action["kind"],
+                    "request": result.action["request"],
+                }
             db.add(
                 ChatToolCall(
                     message_id=assistant.id,
@@ -402,6 +408,7 @@ def list_providers():
     return {
         "default_mode": settings.chat_default_mode,
         "auto_preference": settings.chat_auto_preference,
+        "actions_enabled": settings.chat_actions_enabled,
         "providers": [
             {"name": provider.name, "model": provider.model, "configured": provider.configured}
             for provider in chat_llm.providers().values()

@@ -137,6 +137,7 @@ def chat_api(monkeypatch):
     monkeypatch.setattr(api, "Session", session)
     monkeypatch.setattr(api, "_recent_sends", type(api._recent_sends)())
     monkeypatch.setattr(settings, "chat_enabled", True)
+    monkeypatch.setattr(settings, "chat_actions_enabled", False)
     monkeypatch.setattr(settings, "app_token", "chat-test-app-token")
     monkeypatch.setattr(settings, "chat_rate_limit_per_minute", 2)
     remote = TestProvider("cloud", plan("pump", action="on", seconds=10))
@@ -364,3 +365,88 @@ def test_treatment_follow_up_does_not_repeat_the_image_diagnosis(chat_api):
     assert turn["agents_used"] == ["knowledge"] and "hạn chế lây lan" in turn["answer"]
     assert "MobileNetV3" not in turn["answer"] and "mốc trắng" not in turn["answer"]
     assert turn["sources"][0]["ref"] == "plant-knowledge-v1:late-blight-management"
+
+
+def test_plan_schema_meets_structured_output_rules_and_actions_stand_alone():
+    schema = chat_llm.plan_schema()
+    assert set(schema["required"]) == set(schema["properties"])
+    assert schema["additionalProperties"] is False and "default" not in str(schema)
+    combined = Plan(
+        intents=["sensors", "capture"], weather_minutes=60, pump_action=None, pump_seconds=None
+    )
+    assert combined.intents == ["capture"] and combined.weather_minutes is None
+    assert Plan.model_validate_json(plan().model_dump_json()) == plan()
+
+
+def test_action_intents_create_proposals_without_executing(chat_api, monkeypatch):
+    from app.db.models import Policy, WeatherControl
+
+    client, session, provider = chat_api
+    monkeypatch.setattr(settings, "chat_actions_enabled", True)
+    monkeypatch.setattr(settings, "chat_rate_limit_per_minute", 50)
+    with session.begin() as db:
+        db.add_all([Policy(id=1), WeatherControl(id=1, mode="demo", demo_rain=False)])
+    headers = {"Authorization": f"Bearer {settings.app_token}"}
+    base = "/api/v1/chat/conversations"
+    path = f"{base}/{client.post(base, json={}, headers=headers).json()['id']}/messages"
+    assert client.get("/api/v1/chat/providers", headers=headers).json()["actions_enabled"]
+
+    def ask(new_plan, message="lệnh"):
+        provider.plan = new_plan
+        response = client.post(path, json={"message": message}, headers=headers)
+        assert response.status_code == 200
+        return response.json()
+
+    turn = ask(plan("pump", action="on", seconds=10))
+    action = turn["proposed_action"]
+    assert turn["status"] == "action" and "ngoại tuyến" in turn["answer"]
+    assert action["kind"] == "pump" and action["confirm"] is True
+    assert action["request"]["action"] == "pump_on"
+    assert action["request"]["duration_seconds"] == 10
+
+    action = ask(plan("pump", action="off"))["proposed_action"]
+    assert action["confirm"] is False and action["request"]["action"] == "pump_off"
+    assert ask(plan("pump", action="on", seconds=120))["proposed_action"] is None
+
+    turn = ask(
+        plan("schedule").model_copy(
+            update=dict(
+                schedule_interval_minutes=1,
+                schedule_threshold=30,
+                schedule_duration_seconds=4,
+                schedule_cooldown_seconds=30,
+            )
+        )
+    )
+    action = turn["proposed_action"]
+    assert action["kind"] == "schedule" and action["confirm"] is True
+    assert action["request"]["changes"] == {
+        "schedule_kind": "interval",
+        "interval_minutes": 1,
+        "threshold": 30,
+        "duration_seconds": 4,
+        "cooldown_seconds": 30,
+        "enabled": True,
+    }
+    assert "mỗi 1 phút" in action["summary"]
+
+    times = plan("schedule").model_copy(update=dict(schedule_times=["6h", "17:30"]))
+    action = ask(times)["proposed_action"]
+    assert action["request"]["changes"]["daily_times"] == ["06:00", "17:30"]
+    invalid = ask(plan("schedule").model_copy(update=dict(schedule_threshold=90)))
+    assert invalid["status"] == "insufficient_data" and invalid["proposed_action"] is None
+
+    rain = plan("weather_mode").model_copy(update=dict(demo_rain=True))
+    action = ask(rain)["proposed_action"]
+    assert action["request"] == {"mode": "demo", "demo_rain": True}
+    assert action["confirm"] is False
+    assert ask(plan("capture"))["proposed_action"]["kind"] == "capture"
+
+    monkeypatch.setattr(settings, "chat_actions_enabled", False)
+    turn = ask(plan("schedule").model_copy(update=dict(schedule_enabled=False)))
+    assert turn["status"] == "read_only" and turn["proposed_action"] is None
+    with session() as db:
+        assert db.scalar(select(Command)) is None
+        assert db.get(Policy, 1).enabled is False
+        tool = db.scalar(select(ChatToolCall).where(ChatToolCall.tool == "capture"))
+        assert tool.sanitized_args["proposal"]["kind"] == "capture"

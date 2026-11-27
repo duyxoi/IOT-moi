@@ -116,6 +116,7 @@ aiot-plant-care/
 Trợ lý, tra cứu tài liệu và cảnh báo multi-agent mặc định tắt. Đặt `CHAT_ENABLED=true` để bật Trợ lý và RAG, hoặc `MONITORING_ENABLED=true` để bật Cảnh báo trong `.env`, rồi khởi động lại backend.
 
 - [Trợ lý cây trồng và benchmark Phase 1](docs/chat-phase-1.md)
+- [Trợ lý ra lệnh bằng chữ/giọng nói: bơm, lịch tưới, thời tiết DEMO, chụp ảnh](docs/assistant-actions.md)
 - [Giám sát và cảnh báo Phase 2](docs/monitoring-alerts.md)
 - [Tra cứu tài liệu cà chua Phase 3](docs/plant-knowledge.md)
 

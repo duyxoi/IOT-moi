@@ -5,6 +5,7 @@ import { Icon, ProtectedImage } from "@/components/dashboard";
 import Link from "next/link";
 import { AiHistory } from "@/components/ai-history";
 import { Job, request, statusLabel, API } from "@/lib/api";
+import { CAM_IP_STORAGE_KEY, DEFAULT_CAM_IP } from "@/lib/camera";
 
 type CamStatus = {
   online: boolean;
@@ -33,9 +34,7 @@ type AiOverlayMessage = {
   timestamp?: number;
 };
 
-const CAM_IP_STORAGE_KEY = "plantcare_esp32_cam_ip";
 const CAM_INTERVAL_STORAGE_KEY = "plantcare_esp32_cam_interval_min";
-const DEFAULT_CAM_IP = "10.206.13.82";
 const DEFAULT_CAPTURE_INTERVAL_MIN = 30;
 
 function formatCountdown(sec: number | undefined): string {

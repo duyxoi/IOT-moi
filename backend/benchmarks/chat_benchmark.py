@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.core.schemas import Readings
+from app.core.settings import settings
 from app.db.models import AgentAlert
 from app.integrations.chat_llm import Intent, Plan, ProviderError, providers, route
 from app.modules.alerts import alert_view
@@ -449,6 +450,8 @@ def main():
         action="store_true",
         help="Exit nonzero on a mismatch or unavailable mode.",
     )
+    # The fixed cases measure routing and read-only answers; action proposals are tested separately.
+    settings.chat_actions_enabled = False
     return asyncio.run(run(parser.parse_args()))
 
 

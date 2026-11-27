@@ -1,4 +1,6 @@
-"""Grounded, read-only tools. The supervisor selects intents but cannot execute code."""
+"""Grounded tools. The supervisor selects intents but cannot execute code.
+
+Action intents only produce proposals; the UI executes them through the regular control API."""
 
 import re
 from dataclasses import dataclass, field
@@ -10,10 +12,12 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.schemas import DEVICE_ID, Readings, fresh
+from app.core.schemas import DEVICE_ID, PolicyRequest, Readings, fresh
+from app.core.settings import settings
 from app.db.models import Command, Device, Job, PlantImage, Policy, Reading
 from app.integrations.chat_llm import Intent, Plan
 from app.modules.alerts import AlertView, alert_view, read_alerts
+from app.modules.chat_actions import propose, read_only_answer
 from app.modules.knowledge import (
     IMAGE_REFERENCE,
     Citation,
@@ -25,7 +29,7 @@ from app.modules.knowledge import (
 from app.modules.schedule import LOCAL, latest_slot
 from app.modules.weather_control import active_weather
 
-Status = Literal["ok", "insufficient_data", "read_only", "unsupported"]
+Status = Literal["ok", "insufficient_data", "read_only", "unsupported", "action"]
 IrrigationDecision = Literal["recommend", "wait", "insufficient_data"]
 
 
@@ -49,6 +53,7 @@ class ToolResult(BaseModel):
     sources: list[Source]
     duration_ms: int = 0
     decision: IrrigationDecision | None = None
+    action: dict | None = None
 
 
 class SensorFact(BaseModel):
@@ -84,6 +89,7 @@ class CommandFact(BaseModel):
 
 class WeatherFact(BaseModel):
     mode: Literal["demo", "live"]
+    demo_rain: bool | None = None
     available: bool
     source: str
     rain_expected: bool | None = None
@@ -117,6 +123,7 @@ class Snapshot:
     alerts: list[AlertView] = field(default_factory=list)
     connection_alerts: list[AlertView] = field(default_factory=list)
     reference_leaf: ImageFact | None = None
+    schedule: PolicyRequest | None = None
 
 
 AGENTS = {
@@ -131,6 +138,9 @@ AGENTS = {
     "alerts": "iot",
     "connection_alerts": "iot",
     "knowledge": "knowledge",
+    "schedule": "irrigation",
+    "weather_mode": "weather",
+    "capture": "plant_health",
 }
 PUMP_STATES = {"on": "bật", "off": "tắt", "unknown": "chưa xác nhận"}
 COMMAND_STATES = {
@@ -212,7 +222,8 @@ def read_snapshot(
 ) -> Snapshot:
     intents = set(plan.intents)
     snapshot = Snapshot()
-    if intents & {"sensors", "irrigation"}:
+    actions = settings.chat_actions_enabled
+    if intents & {"sensors", "irrigation"} or (actions and "pump" in intents):
         device = db.get(Device, DEVICE_ID)
         if device:
             snapshot.device = DeviceFact(
@@ -264,7 +275,18 @@ def read_snapshot(
                 status=command.status,
                 updated_at=command.updated_at,
             )
-    if "irrigation" in intents or ("weather" in intents and (plan.weather_minutes or 0) <= 60):
+    if actions and intents & {"pump", "schedule"} and (policy := db.get(Policy, 1)):
+        try:
+            snapshot.schedule = PolicyRequest.model_validate(
+                {key: getattr(policy, key) for key in PolicyRequest.model_fields}
+            )
+        except ValidationError:
+            snapshot.schedule = None
+    if (
+        "irrigation" in intents
+        or ("weather" in intents and (plan.weather_minutes or 0) <= 60)
+        or (actions and "weather_mode" in intents)
+    ):
         snapshot.weather = WeatherFact.model_validate(active_weather(db, at))
     for purpose in intents & {"leaf", "fruit"}:
         if image := _image_fact(db, purpose, prior_images):
@@ -568,7 +590,7 @@ def execute_plan(
     intents = tuple(dict.fromkeys(plan.intents))
     for intent in sorted(intents, key=lambda item: item == "knowledge"):
         started = perf_counter()
-        decision = None
+        decision = action = None
         match intent:
             case "sensors":
                 status, answer, sources = _sensors(snapshot, at)
@@ -597,6 +619,11 @@ def execute_plan(
                     ("Cần đo hoặc hiệu chuẩn lưu lượng bơm trước khi ước lượng lượng nước."),
                     [],
                 )
+            case "pump" | "schedule" | "weather_mode" | "capture" if settings.chat_actions_enabled:
+                status, answer, action = propose(intent, plan, snapshot, at)
+                sources = []
+            case "schedule" | "weather_mode" | "capture":
+                status, answer, sources = "read_only", read_only_answer(intent), []
             case "pump":
                 preview = ""
                 if plan.pump_action == "off":
@@ -632,6 +659,7 @@ def execute_plan(
                 sources=sources,
                 duration_ms=round((perf_counter() - started) * 1000),
                 decision=decision,
+                action=action,
             )
         )
     return results

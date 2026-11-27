@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     chat_timeout_seconds: int = Field(default=35, ge=5, le=45)
     chat_max_output_tokens: int = Field(default=256, ge=64, le=1024)
     chat_rate_limit_per_minute: int = Field(default=12, ge=1, le=120)
+    # Cho phép trợ lý đề xuất thao tác (bơm, lịch tưới, thời tiết DEMO, chụp ảnh).
+    # Giao diện chỉ gọi API điều khiển sẵn có sau khi người dùng xác nhận.
+    chat_actions_enabled: bool = False
     monitoring_enabled: bool = False
     monitoring_interval_seconds: int = Field(default=5, ge=1, le=60)
     monitoring_offline_seconds: int = Field(default=45, gt=20, le=3600)

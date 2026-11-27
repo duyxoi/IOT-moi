@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Dashboard, statusLabel, time } from "@/lib/api";
+import { AssistantWidget } from "./assistant/widget";
 import { Icon } from "./dashboard";
 
 type NotifCategory = "all" | "watering" | "image" | "system";
@@ -109,8 +110,7 @@ function buildNotifications(data: Dashboard): NotifItem[] {
         job.result?.rain_probability !== undefined
           ? `${Math.round(job.result.rain_probability * 100)}%`
           : "—";
-      const label =
-        job.result?.label ?? (statusLabel[job.status] ?? job.status);
+      const label = job.result?.label ?? statusLabel[job.status] ?? job.status;
       items.push({
         id: `job-weather-${job.id}`,
         category: "system",
@@ -236,7 +236,10 @@ function HeaderNotifications({ data }: { data: Dashboard }) {
       >
         <Icon name="bell" size={20} />
         {unreadCount > 0 && (
-          <span className="notif-bell-badge" aria-label={`${unreadCount} thông báo mới`}>
+          <span
+            className="notif-bell-badge"
+            aria-label={`${unreadCount} thông báo mới`}
+          >
             {unreadCount > 99 ? "99+" : unreadCount}
           </span>
         )}
@@ -276,7 +279,11 @@ function HeaderNotifications({ data }: { data: Dashboard }) {
             </div>
           </div>
 
-          <div className="notif-tabs" role="tablist" aria-label="Lọc loại thông báo">
+          <div
+            className="notif-tabs"
+            role="tablist"
+            aria-label="Lọc loại thông báo"
+          >
             {(
               [
                 ["all", `Tất cả (${allItems.length})`],
@@ -373,9 +380,7 @@ function HeaderNotifications({ data }: { data: Dashboard }) {
               {Array.from({ length: totalPages }, (_, idx) => idx + 1)
                 .filter(
                   (p) =>
-                    p === 1 ||
-                    p === totalPages ||
-                    Math.abs(p - safePage) <= 1,
+                    p === 1 || p === totalPages || Math.abs(p - safePage) <= 1,
                 )
                 .map((p) => (
                   <button
@@ -664,6 +669,7 @@ export function AppShell({
           </footer>
         </main>
       </div>
+      {data.features?.chat && pathname !== "/chat" && <AssistantWidget />}
     </div>
   );
 }
